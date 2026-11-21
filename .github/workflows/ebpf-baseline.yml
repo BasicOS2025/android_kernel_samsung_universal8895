@@ -1,0 +1,64 @@
+name: Validate 8895 eBPF migration baseline
+on:
+  workflow_dispatch:
+  push:
+    branches: ['experimental/8895-4.14-ebpf']
+  pull_request:
+    paths:
+      - 'kernel/bpf/**'
+      - 'include/linux/filter.h'
+      - 'include/uapi/linux/bpf.h'
+      - 'arch/arm64/net/**'
+      - 'tools/testing/selftests/bpf/**'
+      - '.github/workflows/ebpf-baseline.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ebpf-baseline-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        device: [dreamlte, dream2lte, greatlte]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y bc bison flex gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libssl-dev libelf-dev make
+      - name: Build test and device kernel
+        env:
+          DEVICE: ${{ matrix.device }}
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/kernel"
+          mkdir -p artifacts
+          make -C tools/testing/selftests/bpf
+          # This runner cannot execute the modified kernel. Runtime tests belong on hardware.
+          make -C tools/testing/selftests/bpf clean
+          make -C tools/testing/selftests/bpf CROSS_COMPILE=aarch64-linux-gnu- LDFLAGS=-static
+          cp tools/testing/selftests/bpf/bpf_compat artifacts/bpf_compat-linux-arm64
+          make O="$output" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- "exynos8895-${DEVICE}_defconfig"
+          for option in BPF_SYSCALL BPF_JIT CGROUP_BPF SOCK_CGROUP_DATA; do
+            grep -qx "CONFIG_${option}=y" "$output/.config"
+          done
+          make -j4 O="$output" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- HOSTCFLAGS='-O2 -fcommon' Image dtbs 2>&1 | tee artifacts/build.log
+          cp "$output/arch/arm64/boot/Image" artifacts/
+          cp "$output/.config" artifacts/kernel.config
+          mkdir -p artifacts/dtbs
+          find "$output/arch/arm64/boot/dts/exynos" -name "*${DEVICE}*.dtb" -exec cp {} artifacts/dtbs/ \;
+          test -n "$(find artifacts/dtbs -name '*.dtb' -print -quit)"
+          git diff --exit-code
+          git rev-parse HEAD > artifacts/source-commit.txt
+          printf '%s\n' 'Experimental Linux 4.4 baseline. Not a completed 4.14 port or flashable boot image. Test binary requires a matching Linux runtime.' > artifacts/README.txt
+          (cd artifacts && sha256sum Image bpf_compat-linux-arm64 dtbs/*.dtb > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ebpf-baseline-${{ matrix.device }}
+          path: artifacts/
+          retention-days: 14
